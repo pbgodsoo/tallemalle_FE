@@ -19,6 +19,14 @@ const props = defineProps({
     type: Array,
     default: () => [], // 데이터가 안 넘어오면 빈 배열로 초기화
   },
+  hasMore: {
+    type: Boolean,
+    default: false,
+  },
+  isLoadingMore: {
+    type: Boolean,
+    default: false,
+  },
   isConnected: {
     type: Boolean,
     default: false, // 기본값은 '연결 안 됨'
@@ -30,7 +38,7 @@ const props = defineProps({
 })
 
 // Emits 정의 (부모에게 보낼 신호)
-const emit = defineEmits(['send-message', 'send-image', 'open-profile'])
+const emit = defineEmits(['send-message', 'send-image', 'exit', 'load-more'])
 
 /**
  * ==============================================================================
@@ -47,9 +55,12 @@ const handleSendImage = (imageData) => {
   emit('send-image', imageData)
 }
 
-// 프로필 열기 핸들러 (MessageList -> ChatPanel -> ChatView)
-const handleOpenProfile = (userId) => {
-  emit('open-profile', userId)
+const handleExit = () => {
+  emit('exit')
+}
+
+const handleLoadMore = () => {
+  emit('load-more')
 }
 </script>
 
@@ -65,10 +76,15 @@ const handleOpenProfile = (userId) => {
     class="flex-1 flex flex-col glass-panel rounded-[2.5rem] overflow-hidden relative bg-white/90 backdrop-blur border border-white/50 shadow-xl"
   >
     <!-- 1. 상단 헤더 -->
-    <ChatHeader :is-connected="isConnected" :ride-info="rideInfo" />
+    <ChatHeader :is-connected="isConnected" :ride-info="rideInfo" @exit="handleExit" />
 
     <!-- 2. 메시지 리스트 (스크롤 영역) -->
-    <MessageList :messages="messages" @open-profile="handleOpenProfile" />
+    <MessageList
+      :messages="messages"
+      :has-more="hasMore"
+      :is-loading-more="isLoadingMore"
+      @load-more="handleLoadMore"
+    />
 
     <!-- 3. 하단 입력창 -->
     <ChatComposer @send-message="handleSendMessage" @send-image="handleSendImage" />

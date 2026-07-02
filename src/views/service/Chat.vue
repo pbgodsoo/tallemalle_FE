@@ -4,18 +4,22 @@
  * 1. IMPORTS (라이브러리 -> 스토어/API -> 컴포넌트)
  * ==============================================================================
  */
-import { ref, reactive, onMounted, onUnmounted, provide } from 'vue'
+import { ref, reactive, onMounted, onUnmounted, provide, watch } from 'vue'
 import { storeToRefs } from 'pinia'
+import { Client } from '@stomp/stompjs'
+import { useRoute, useRouter } from 'vue-router'
 
 // Stores & API
 import { useAuthStore } from '@/stores/auth'
 import { useRecruitStore } from '@/stores/recruit'
+import { useChatStore } from '@/stores/chat'
 import api from '@/api/chat'
+import mainApi from '@/api/main'
 
 // Components
 import ChatPanel from '@/components/chat/ChatPanel.vue'
 import RideSidebar from '@/components/chat/RideSidebar.vue'
-import ProfileModal from '@/components/chat/ProfileModal.vue'
+import ChatAccessModal from '@/components/chat/ChatAccessModal.vue'
 
 /**
  * ==============================================================================
@@ -24,12 +28,17 @@ import ProfileModal from '@/components/chat/ProfileModal.vue'
  */
 const authStore = useAuthStore()
 const recruitStore = useRecruitStore()
+const chatStore = useChatStore()
 const { user } = storeToRefs(authStore)
 const { recruitId } = storeToRefs(recruitStore)
+const route = useRoute()
+const router = useRouter()
 
-// 하위 컴포넌트(Header, MemberList)에서 내 이름을 쓸 수 있도록 전달
+// 하위 컴포넌트(Header, MemberList)에서 내 이름/이미지를 쓸 수 있도록 전달
 const myUserName = ref('익명')
+const myUserImg = ref('')
 provide('myUserName', myUserName)
+provide('myUserImg', myUserImg)
 
 /**
  * ==============================================================================
@@ -38,35 +47,260 @@ provide('myUserName', myUserName)
  */
 // WebSocket 관련
 const isConnected = ref(false)
-let socket = null
+let stompClient = null
+const roomId = ref(null)
 
 // 사용자 정보
 const myUserId = ref(`user_${Math.floor(Math.random() * 1000)}`)
-const myUserImg = ref('')
 
 // 데이터 관련
 const messages = ref([]) // 채팅 메시지 목록
 const usersData = ref({}) // 참여자 정보 (User Map)
 const rideInfo = ref(null) // 여정 정보
+const isLoadingMore = ref(false)
+const hasMore = ref(true)
+const oldestCursor = ref(null)
+const PAGE_SIZE = 30
 
 // UI 상태
 const isLoading = ref(false)
-const isProfileModalOpen = ref(false)
-
-// 프로필 모달 데이터
-const currentProfile = reactive({
-  id: '',
-  name: '',
-  lv: '',
-  img: '',
-  meta: '',
-  bio: '',
-  score: 0,
-  rank: '',
-  stats: { time: 0, silent: 0 },
-  reviews: [],
-  isBlocked: false,
+const accessModal = reactive({
+  open: false,
+  title: '',
+  message: '',
+  confirmText: '확인',
+  onConfirm: null,
 })
+const hasShownWsError = ref(false)
+const accessBlocked = ref(false)
+
+
+const showAccessModal = (title, message, confirmText, onConfirm) => {
+  accessModal.open = true
+  accessModal.title = title
+  accessModal.message = message
+  accessModal.confirmText = confirmText
+  accessModal.onConfirm = onConfirm
+  accessBlocked.value = true
+}
+
+const handleAccessConfirm = () => {
+  if (typeof accessModal.onConfirm === 'function') {
+    accessModal.onConfirm()
+  }
+  accessModal.open = false
+}
+
+const formatTime = (date) => {
+  const now = date instanceof Date ? date : new Date(date)
+  return `${now.getHours()}:${String(now.getMinutes()).padStart(2, '0')}`
+}
+
+const resolveProfileImage = (raw) =>
+  raw?.imageUrl ||
+  raw?.profileImageUrl ||
+  raw?.profileImage ||
+  raw?.userImg ||
+  raw?.img ||
+  ''
+
+const getDefaultAvatar = (userId) =>
+  `https://api.dicebear.com/7.x/avataaars/svg?seed=${userId || 'Unknown'}`
+
+const buildUserDisplay = (userId, userName, userImg) => {
+  const fallback = usersData.value?.[userId] || usersData.value?.['Unknown'] || {}
+  return {
+    name: userName || fallback.name || '알수없음',
+    img: userImg || fallback.img || getDefaultAvatar(userId),
+  }
+}
+
+const normalizeHistoryMessage = (item) => {
+  if (!item || typeof item !== 'object') return null
+
+  // 이미 UI 포맷이면 그대로 사용
+  if (item.text && ['me', 'other', 'system', 'date', 'image'].includes(item.type)) {
+    return item
+  }
+
+  const senderId = item.senderId || item.writerIdx || item.userId
+  const senderName = item.senderName || item.writer || item.userName
+  const contents = item.contents || item.text || item.message || item.content
+
+  if (!contents) return null
+
+  const isMe = String(senderId) === String(myUserId.value)
+  const timeSource = item.timestamp || item.createdAt || new Date()
+  const messageType = item.type || 'message'
+  const isImageMessage = messageType === 'image'
+  let senderImg =
+    item.senderImg ||
+    item.senderImageUrl ||
+    item.profileImage ||
+    item.profileImageUrl ||
+    item.userImg ||
+    item.img ||
+    item.imageUrl ||
+    item.image_url
+  if (isImageMessage && senderImg && senderImg === contents) {
+    senderImg = null
+  }
+  const displayUser = buildUserDisplay(senderId || 'Unknown', senderName, senderImg)
+
+  if (messageType === 'image') {
+    return {
+      id: item.idx || item.id || Date.now() + Math.random(),
+      type: 'image',
+      isMe,
+      userId: senderId || 'Unknown',
+      text: contents,
+      time: formatTime(timeSource),
+      user: displayUser,
+    }
+  }
+
+  return {
+    id: item.idx || item.id || Date.now() + Math.random(),
+    type: isMe ? 'me' : 'other',
+    userId: senderId || 'Unknown',
+    text: contents,
+    time: formatTime(timeSource),
+    user: displayUser,
+  }
+}
+
+const normalizeParticipants = (payload) => {
+  const data = payload?.result ?? payload ?? []
+  if (!Array.isArray(data)) return {}
+
+  return data.reduce((acc, item) => {
+    const userId = item.userIdx || item.userId || item.id
+    const userName = item.userName || item.name
+    const userImg = item.imageUrl || item.image_url || item.img || item.userImg
+    if (!userId || !userName) return acc
+    if (String(userId) === String(myUserId.value)) return acc
+
+    acc[userId] = {
+      name: userName,
+      img: userImg || `https://api.dicebear.com/7.x/avataaars/svg?seed=${userId}`,
+      lv: 'LV. 1',
+      meta: '참여 중',
+      bio: '',
+      score: 50,
+      rank: '-',
+      stats: { time: 0, silent: 0 },
+      reviews: [],
+    }
+    return acc
+  }, {})
+}
+
+const getRecruitStatus = (data) => {
+  const raw =
+    data?.status ||
+    data?.recruitStatus ||
+    data?.recruit?.status ||
+    data?.recruit?.recruitStatus ||
+    null
+  return raw ? String(raw).toUpperCase() : null
+}
+
+const getDriverName = (data) => {
+  return (
+    data?.call?.driver?.name ||
+    data?.call?.driverName ||
+    data?.call?.driver?.nickname ||
+    data?.call?.driver?.userName ||
+    data?.driver?.name ||
+    data?.driverName ||
+    data?.driver?.nickname ||
+    null
+  )
+}
+
+const mapRecruitToRideInfo = (payload) => {
+  if (!payload) return null
+
+  const data = payload.result ?? payload
+  if (!data) return null
+
+  const startTime =
+    data.departureTime || data.startTime
+      ? formatTime(data.departureTime || data.startTime)
+      : '--:--'
+
+  const status = getRecruitStatus(data)
+  const driverName = getDriverName(data)
+  const totalFare = Number(data.estimatedFare ?? data.estimated_fare ?? 0)
+  const myFare = Number(data.myFare ?? data.my_fare ?? 0)
+  const isMatching = ['RECRUITING', 'FULL', 'CALLING'].includes(status)
+  const isDriven = ['DRIVING', 'END'].includes(status)
+
+  return {
+    driver: {
+      type: '택시',
+      name: isMatching ? '매칭 대기중' : isDriven ? driverName || '알 수 없음' : driverName || '매칭 대기중',
+      car: '-',
+      plate: '-',
+    },
+    route: {
+      start: data.startPointName || data.startPoint || data.startLocation || '...',
+      dest: data.destPointName || data.destPoint || data.endLocation || '...',
+      startTime,
+      endTime: startTime,
+    },
+    payment: {
+      status: '예상',
+      total: Number.isFinite(totalFare) ? totalFare : 0,
+      mine: Number.isFinite(myFare) ? myFare : 0,
+    },
+    status,
+  }
+}
+
+const mergeRideInfo = (primary, fallback) => {
+  if (!primary && !fallback) return null
+  if (!primary) return fallback
+  if (!fallback) return primary
+  return {
+    driver: { ...fallback.driver, ...primary.driver },
+    route: { ...fallback.route, ...primary.route },
+    payment: { ...fallback.payment, ...primary.payment },
+    status: primary.status || fallback.status,
+  }
+}
+
+const urlBase64ToUint8Array = (base64String) => {
+  const padding = '='.repeat((4 - (base64String.length % 4)) % 4)
+  const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/')
+  const rawData = atob(base64)
+  const outputArray = new Uint8Array(rawData.length)
+  for (let i = 0; i < rawData.length; ++i) {
+    outputArray[i] = rawData.charCodeAt(i)
+  }
+  return outputArray
+}
+
+const registerPushSubscription = async () => {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return
+  const permission = await Notification.requestPermission()
+  if (permission !== 'granted') return
+
+  const registration = await navigator.serviceWorker.register('/sw.js')
+  const existing = await registration.pushManager.getSubscription()
+
+  const vapidKey = import.meta.env.VITE_VAPID_PUBLIC_KEY
+  if (!vapidKey) return
+
+  const subscription =
+    existing ||
+    (await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: urlBase64ToUint8Array(vapidKey),
+    }))
+
+  await api.subscribePush(subscription.toJSON())
+}
 
 /**
  * ==============================================================================
@@ -76,7 +310,7 @@ const currentProfile = reactive({
 // 메시지 전송 처리
 const handleSendMessage = (textToSend) => {
   const now = new Date()
-  const timeStr = `${now.getHours()}:${String(now.getMinutes()).padStart(2, '0')}`
+  const timeStr = formatTime(now)
 
   // Optimistic Update (낙관적 업데이트)
   messages.value.push({
@@ -87,15 +321,15 @@ const handleSendMessage = (textToSend) => {
   })
 
   // 실제 서버 전송
-  if (socket && isConnected.value) {
+  if (stompClient && isConnected.value && roomId.value) {
     const payload = {
-      userId: myUserId.value,
-      userName: myUserName.value,
-      userImg: myUserImg.value,
-      text: textToSend,
+      contents: textToSend,
       timestamp: now.toISOString(),
     }
-    socket.send(JSON.stringify(payload))
+    stompClient.publish({
+      destination: `/app/chat/send/${roomId.value}`,
+      body: JSON.stringify(payload),
+    })
   } else {
     messages.value.push({
       id: Date.now() + 1,
@@ -106,42 +340,78 @@ const handleSendMessage = (textToSend) => {
 }
 
 // 이미지 전송 처리
-const handleSendImage = (imageData) => {
+const handleSendImage = async (file) => {
+  if (!file) return
   const now = new Date()
-  const timeStr = `${now.getHours()}:${String(now.getMinutes()).padStart(2, '0')}`
+  const timeStr = formatTime(now)
 
-  // 1. 내 화면에 이미지 표시
-  messages.value.push({
-    id: Date.now(),
-    type: 'image',
-    isMe: true,
-    text: imageData,
-    time: timeStr,
-  })
+  try {
+    const presignRes = await api.getChatImagePresign(file.name, file.type)
+    const presignData = presignRes?.result ?? presignRes
+    const uploadUrl = presignData?.uploadUrl
+    const publicUrl = presignData?.publicUrl
 
-  // 2. 소켓 전송
-  if (socket && isConnected.value) {
-    const payload = {
-      type: 'image',
-      userId: myUserId.value,
-      userName: myUserName.value,
-      userImg: myUserImg.value,
-      text: imageData,
-      timestamp: now.toISOString(),
+    if (!uploadUrl || !publicUrl) {
+      throw new Error('업로드 URL을 가져오지 못했습니다.')
     }
-    socket.send(JSON.stringify(payload))
+
+    await fetch(uploadUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': file.type,
+      },
+      body: file,
+    })
+
+    // 1. 내 화면에 이미지 표시
+    messages.value.push({
+      id: Date.now(),
+      type: 'image',
+      isMe: true,
+      text: publicUrl,
+      time: timeStr,
+    })
+
+    // 2. 소켓 전송 (이미지 URL 저장)
+    if (stompClient && isConnected.value && roomId.value) {
+      const payload = {
+        type: 'image',
+        contents: publicUrl,
+        timestamp: now.toISOString(),
+      }
+      stompClient.publish({
+        destination: `/app/chat/send/${roomId.value}`,
+        body: JSON.stringify(payload),
+      })
+    }
+  } catch (error) {
+    messages.value.push({
+      id: Date.now() + 1,
+      type: 'system',
+      text: '⚠️ 이미지 전송에 실패했습니다.',
+    })
   }
 }
 
-// 프로필 모달 열기
-const handleOpenProfile = (userId) => {
-  const data = usersData.value[userId] || usersData.value['Unknown']
-  Object.assign(currentProfile, {
-    id: userId,
-    ...data,
-    isBlocked: false,
-  })
-  isProfileModalOpen.value = true
+
+const handleExitRecruit = async () => {
+  if (!roomId.value) return
+  try {
+    await mainApi.leaveRecruit(roomId.value)
+    recruitStore.clear()
+    chatStore.clearUnread(roomId.value)
+    if (stompClient) {
+      stompClient.deactivate()
+      stompClient = null
+    }
+    router.push('/chat')
+  } catch (error) {
+    messages.value.push({
+      id: Date.now() + 1,
+      type: 'system',
+      text: '⚠️ 모집 나가기에 실패했습니다.',
+    })
+  }
 }
 
 /**
@@ -156,18 +426,109 @@ const fetchInitialData = async () => {
     // 스토어에 여정 정보가 있는지 확인
     const storeRideInfo = recruitStore.currentRideInfo
 
-    // API 병렬 호출
-    const [historyData, participantsData, apiRideDetail] = await Promise.all([
-      api.getChatHistory(),
-      api.getChatParticipants(),
-      !storeRideInfo ? api.getRideDetail() : Promise.resolve(null),
+    // API 병렬 호출 (부분 실패 허용)
+    const [historyResult, participantsResult, rideDetailResult] = await Promise.allSettled([
+      roomId.value ? api.getChatHistory(roomId.value, { size: PAGE_SIZE }) : Promise.resolve([]),
+      roomId.value ? api.getChatParticipants(roomId.value) : Promise.resolve([]),
+      roomId.value ? api.getRideDetail(roomId.value) : Promise.resolve(null),
     ])
 
-    messages.value = historyData || []
-    usersData.value = participantsData || {}
+    if (historyResult.status === 'fulfilled') {
+      const historyData = historyResult.value
+      if (historyData?.success === false) {
+        showAccessModal(
+          '채팅방 접근 불가',
+          '참여 중인 채팅방이 아니거나 접근 권한이 없습니다.',
+          '목록으로',
+          () => router.push('/chat'),
+        )
+        return
+      }
+      const historyList = historyData?.result ?? historyData ?? []
+      messages.value = historyList.map(normalizeHistoryMessage).filter(Boolean)
+      oldestCursor.value = historyList.length ? historyList[0]?.idx ?? null : null
+      hasMore.value = historyList.length === PAGE_SIZE
+    } else {
+      const status = historyResult.reason?.response?.status
+      if (status === 404) {
+        showAccessModal(
+          '채팅방을 찾을 수 없습니다',
+          '존재하지 않는 채팅방입니다.\n목록으로 이동합니다.',
+          '목록으로',
+          () => router.push('/chat'),
+        )
+        return
+      } else if (status === 401) {
+        showAccessModal(
+          '로그인이 필요합니다',
+          '채팅방 접근을 위해 로그인해 주세요.',
+          '로그인',
+          () => router.push('/login'),
+        )
+        return
+      } else {
+        showAccessModal(
+          '채팅방 접근 불가',
+          '참여 중인 채팅방이 아니거나 접근 권한이 없습니다.',
+          '목록으로',
+          () => router.push('/chat'),
+        )
+        return
+      }
+    }
 
-    // 스토어 데이터 우선 적용, 없으면 API 데이터 사용
-    rideInfo.value = storeRideInfo || apiRideDetail || null
+    if (participantsResult.status === 'rejected') {
+      const status = participantsResult.reason?.response?.status
+      if (status === 404) {
+        showAccessModal(
+          '채팅방을 찾을 수 없습니다',
+          '존재하지 않는 채팅방입니다.\n목록으로 이동합니다.',
+          '목록으로',
+          () => router.push('/chat'),
+        )
+        return
+      } else if (status === 403) {
+        showAccessModal(
+          '채팅방 접근 불가',
+          '참여 중인 채팅방이 아니거나 접근 권한이 없습니다.',
+          '목록으로',
+          () => router.push('/chat'),
+        )
+        return
+      }
+    }
+
+    if (participantsResult.status === 'fulfilled' && participantsResult.value?.success === false) {
+      showAccessModal(
+        '채팅방 접근 불가',
+        '참여 중인 채팅방이 아니거나 접근 권한이 없습니다.',
+        '목록으로',
+        () => router.push('/chat'),
+      )
+      return
+    }
+
+    usersData.value =
+      participantsResult.status === 'fulfilled' ? normalizeParticipants(participantsResult.value) : {}
+
+    const apiRideDetail = rideDetailResult.status === 'fulfilled' ? rideDetailResult.value : null
+
+    if (rideDetailResult.status === 'rejected') {
+      const status = rideDetailResult.reason?.response?.status
+      if (status === 404) {
+        showAccessModal(
+          '채팅방을 찾을 수 없습니다',
+          '존재하지 않는 채팅방입니다.\n목록으로 이동합니다.',
+          '목록으로',
+          () => router.push('/chat'),
+        )
+        return
+      }
+    }
+
+    // API 기반 여정 정보 우선 적용, 스토어 데이터는 누락값 보정용으로 병합
+    const apiRideInfo = mapRecruitToRideInfo(apiRideDetail)
+    rideInfo.value = mergeRideInfo(apiRideInfo, storeRideInfo)
 
     // Unknown 유저 안전장치
     if (!usersData.value['Unknown']) {
@@ -183,89 +544,98 @@ const fetchInitialData = async () => {
         reviews: [],
       }
     }
-  } catch (error) {
-    // console.error('fetchInitialData 실패:', error)
-    messages.value = [
-      { id: 1, type: 'date', text: 'Today' },
-      { id: 2, type: 'system', text: `⚠️ 데이터를 불러오는데 실패했습니다: ${error.message}` },
-    ]
   } finally {
     isLoading.value = false
   }
 }
 
+const loadOlderMessages = async () => {
+  if (!roomId.value || isLoadingMore.value || !hasMore.value || !oldestCursor.value) return
+  isLoadingMore.value = true
+  try {
+    const res = await api.getChatHistory(roomId.value, {
+      before: oldestCursor.value,
+      size: PAGE_SIZE,
+    })
+    const historyList = res?.result ?? res ?? []
+    if (!Array.isArray(historyList) || historyList.length === 0) {
+      hasMore.value = false
+      return
+    }
+    const normalized = historyList.map(normalizeHistoryMessage).filter(Boolean)
+    messages.value = [...normalized, ...messages.value]
+    oldestCursor.value = historyList[0]?.idx ?? oldestCursor.value
+    if (historyList.length < PAGE_SIZE) {
+      hasMore.value = false
+    }
+  } finally {
+    isLoadingMore.value = false
+  }
+}
+
 // WebSocket 연결 설정
 const connectWebSocket = () => {
-  if (socket && socket.readyState === WebSocket.OPEN) return
+  if (stompClient && stompClient.active) return
+  if (!roomId.value) return
+  if (accessBlocked.value) return
 
   const wsUri = import.meta.env.VITE_WS_URL
-  socket = new WebSocket(wsUri)
-
-  // 연결 성공
-  socket.addEventListener('open', () => {
-    // console.log('WEBSOCKET CONNECTED')
-    isConnected.value = true
-
-    // 입장 메시지 전송
-    const enterMsg = {
-      type: 'enter',
-      userId: myUserId.value,
-      userName: myUserName.value,
-      userImg: myUserImg.value,
-      text: '입장했습니다.',
-      user: {
-        name: myUserName.value,
-        img: myUserImg.value,
-        lv: 'LV. 5', // TODO: 실제 데이터 연동
-        meta: '방금 접속',
-        bio: '반갑습니다!',
-        score: 50,
-        rank: '일반',
-        stats: { time: 0, silent: 0 },
-        reviews: [],
-      },
-    }
-    socket.send(JSON.stringify(enterMsg))
-
-    window.addEventListener('beforeunload', sendLeaveMessage)
+  stompClient = new Client({
+    brokerURL: wsUri,
+    reconnectDelay: 3000,
+    heartbeatIncoming: 10000,
+    heartbeatOutgoing: 10000,
+    onConnect: () => {
+      isConnected.value = true
+      stompClient.subscribe(`/topic/chat/${roomId.value}`, (message) => {
+        try {
+          const parsedData = JSON.parse(message.body)
+          const payload = parsedData.payload !== undefined ? parsedData.payload : parsedData
+          handleSocketMessage(payload)
+        } catch (err) {
+          handleSocketMessage(message.body)
+        }
+      })
+    },
   })
 
-  // 메시지 수신
-  socket.addEventListener('message', (e) => {
-    try {
-      const parsedData = JSON.parse(e.data)
-
-      // [수정 1] 글로벌 타입 필터링 (여기가 핵심입니다!)
-      // DriverPage에서 쓰는 타입들이 들어오면 아예 무시합니다.
-      const ignoreTypes = ['driverLocation', 'drivingPath', 'newRecruit', 'createRecruit']
-      if (parsedData.type && ignoreTypes.includes(parsedData.type)) return
-
-      // [수정 2] payload 추출
-      const payload = parsedData.payload !== undefined ? parsedData.payload : parsedData
-      handleSocketMessage(payload)
-    } catch (err) {
-      handleSocketMessage(e.data)
-    }
-  })
-
-  // 연결 종료
-  socket.addEventListener('close', () => {
-    // console.log('WEBSOCKET CLOSED')
+  stompClient.onWebSocketClose = () => {
     isConnected.value = false
-    window.removeEventListener('beforeunload', sendLeaveMessage)
-  })
+    if (!hasShownWsError.value && !accessBlocked.value) {
+      hasShownWsError.value = true
+      showAccessModal(
+        '연결 오류',
+        '웹소켓 연결이 끊어졌습니다.\n잠시 후 다시 시도해주세요.',
+        '다시 시도',
+        () => {
+          hasShownWsError.value = false
+          connectWebSocket()
+        },
+      )
+    }
+  }
 
-  // 에러 발생
-  socket.addEventListener('error', (err) => {
-    // console.error('WEBSOCKET ERROR', err)
+  stompClient.onStompError = () => {
     isConnected.value = false
-  })
+    if (!hasShownWsError.value && !accessBlocked.value) {
+      hasShownWsError.value = true
+      showAccessModal(
+        '연결 오류',
+        '웹소켓 연결에 문제가 발생했습니다.\n잠시 후 다시 시도해주세요.',
+        '다시 시도',
+        () => {
+          hasShownWsError.value = false
+          connectWebSocket()
+        },
+      )
+    }
+  }
+
+  stompClient.activate()
 }
 
 // 수신된 메시지 처리 핸들러
 const handleSocketMessage = (data) => {
-  if (!socket) return
-
   // 이중 인코딩 처리
   if (typeof data === 'string') {
     try {
@@ -288,37 +658,45 @@ const handleSocketMessage = (data) => {
   if (data.type && ignoreTypes.includes(data.type)) return
 
   // 3. [방 번호 검사] recruitId가 있는데 내 방과 다르면 차단
-  if (data.recruitId && String(data.recruitId) !== String(recruitId.value)) return
+  if (data.recruitId && String(data.recruitId) !== String(roomId.value)) return
 
   // 4. [필수 데이터 검사] 채팅 메시지의 자격 요건 확인
-  // 텍스트(text)도 없고, 이미지(image) 타입도 아니면 채팅으로 인정하지 않음
+  // 텍스트(contents)도 없고, 이미지(image) 타입도 아니면 채팅으로 인정하지 않음
   // (이 부분이 없으면 {lat:37...} 같은 객체가 강제로 채팅창에 뜸)
-  const hasText = data.text || data.msg || data.message || data.content
+  const hasText = data.contents || data.text || data.msg || data.message || data.content
   const isSpecialType = ['image', 'enter', 'leave', 'system'].includes(data.type)
 
   if (!hasText && !isSpecialType) return
   // ============================================================
 
   const now = new Date()
-  const timeStr = `${now.getHours()}:${String(now.getMinutes()).padStart(2, '0')}`
+  const timeStr = formatTime(now)
 
   let textContent = ''
   let userId = 'Unknown'
   let userName = null
   let userImg = null
-  let msgType = data.type || 'other'
+  let msgType = data.type || 'message'
 
   if (typeof data === 'object' && data !== null) {
-    textContent = data.text || data.msg || data.message || data.content
+    textContent = data.contents || data.text || data.msg || data.message || data.content
     // [중요 수정] 텍스트가 없다고해서 JSON.stringify(data)를 하는 코드를 삭제했습니다.
     // 위 필터링을 통과했더라도 텍스트가 없으면 빈 문자열로 둡니다.
     if (!textContent && msgType !== 'image') {
        return // 텍스트도 없고 이미지도 아니면 그리지 않음
     }
-    
-    userId = data.userId || data.sender || 'Unknown'
-    userName = data.userName || data.name
-    userImg = data.userImg || data.img
+
+    userId = data.senderId || data.userId || data.writerIdx || data.sender || 'Unknown'
+    userName = data.senderName || data.userName || data.writer || data.name
+    userImg =
+      data.senderImg ||
+      data.senderImageUrl ||
+      data.profileImage ||
+      data.profileImageUrl ||
+      data.userImg ||
+      data.img ||
+      data.imageUrl ||
+      data.image_url
   } else {
     textContent = String(data)
   }
@@ -329,18 +707,28 @@ const handleSocketMessage = (data) => {
       delete usersData.value[userId]
       // console.log(`[ChatView] 유저 퇴장: ${userName} (${userId})`)
     }
+    messages.value.push({
+      id: Date.now() + Math.random(),
+      type: 'system',
+      text: textContent || '누군가 채팅방을 나갔습니다.',
+      time: timeStr,
+    })
     return
   }
 
   // 2. 내가 보낸 메시지 무시
-  if (userId === myUserId.value) return
+  if (String(userId) === String(myUserId.value)) return
 
   // 3. 유저 정보 갱신/등록
+  if (msgType === 'image' && userImg && userImg === textContent) {
+    userImg = null
+  }
+
   if (userId !== 'Unknown' && !usersData.value[userId]) {
     const newUserData = data.user || {}
     usersData.value[userId] = {
       name: userName || '이름 없음',
-      img: userImg || `https://api.dicebear.com/7.x/avataaars/svg?seed=${userId}`,
+      img: userImg || getDefaultAvatar(userId),
       lv: newUserData.lv || 'LV. 1',
       meta: newUserData.meta || '정보 없음',
       bio: newUserData.bio || '안녕하세요!',
@@ -352,66 +740,53 @@ const handleSocketMessage = (data) => {
   }
 
   // 4. 입장(enter) 시 Handshake
-  if (msgType === 'enter') {
-    if (socket && isConnected.value) {
-      const existMsg = {
-        type: 'exist',
-        userId: myUserId.value,
-        userName: myUserName.value,
-        userImg: myUserImg.value,
-        text: '',
-      }
-      socket.send(JSON.stringify(existMsg))
-    }
-    return
-  }
-
-  // 5. exist 메시지 무시
-  if (msgType === 'exist') return
+  if (msgType === 'enter') return
 
   // 6. 메시지 목록 추가
-  const senderInfo = usersData.value[userId] || usersData.value['Unknown']
-  const displayUser = {
-    ...senderInfo,
-    name: userName || senderInfo.name,
-    img: userImg || senderInfo.img,
-  }
+  const displayUser = buildUserDisplay(userId, userName, userImg)
 
   messages.value.push({
     id: Date.now() + Math.random(),
-    type: msgType,
+    type: msgType === 'message' ? 'other' : msgType,
     userId: userId,
     text: textContent,
     time: timeStr,
     user: displayUser,
   })
-}
 
-// 퇴장 메시지 전송 (내부용)
-const sendLeaveMessage = () => {
-  if (socket && socket.readyState === WebSocket.OPEN) {
-    const leaveMsg = {
-      type: 'leave',
-      userId: myUserId.value,
-      userName: myUserName.value,
-    }
-    socket.send(JSON.stringify(leaveMsg))
+  if (document.hidden) {
+    chatStore.markUnread(roomId.value)
   }
 }
 
+// 퇴장 메시지 전송 (내부용)
 /**
  * ==============================================================================
  * 6. LIFECYCLE (생명주기 훅)
  * ==============================================================================
  */
 onMounted(async () => {
+  const paramId = Number(route.params.id)
+  roomId.value = Number.isFinite(paramId) ? paramId : null
+  if (roomId.value && recruitId.value !== roomId.value) {
+    recruitId.value = roomId.value
+  }
+  if (roomId.value) {
+    chatStore.clearUnread(roomId.value)
+  }
   // 1. 내 정보 설정
   if (user.value) {
-    myUserId.value = user.value.id || user.value.userId
-    myUserName.value = user.value.name || user.value.nickname || user.value.userName || '익명'
-    myUserImg.value = user.value.img || user.value.profileImage || user.value.userImg || ''
+    myUserId.value = user.value.idx || user.value.id || user.value.userId
+    myUserName.value = user.value.nickname || user.value.name || user.value.userName || '익명'
+    myUserImg.value = resolveProfileImage(user.value)
   } else {
-    console.warn('[auth] 로그인 사용자 정보가 없습니다. localStorage USERINFO 확인 필요')
+    showAccessModal(
+      '로그인이 필요합니다',
+      '채팅방 접근을 위해 로그인해 주세요.',
+      '로그인',
+      () => router.push('/login'),
+    )
+    return
   }
 
   // 2. 초기 데이터 로드
@@ -419,12 +794,51 @@ onMounted(async () => {
 
   // 3. 웹소켓 연결
   connectWebSocket()
+
+  // 4. 푸시 구독 등록
+  registerPushSubscription()
 })
 
+watch(
+  () => user.value,
+  (nextUser) => {
+    if (!nextUser) return
+    myUserName.value = nextUser.nickname || nextUser.name || nextUser.userName || '익명'
+    myUserImg.value = resolveProfileImage(nextUser)
+  },
+  { immediate: true },
+)
+
+watch(
+  () => route.params.id,
+  async (nextId) => {
+    const paramId = Number(nextId)
+    roomId.value = Number.isFinite(paramId) ? paramId : null
+    if (roomId.value && recruitId.value !== roomId.value) {
+      recruitId.value = roomId.value
+    }
+    if (roomId.value) {
+      chatStore.clearUnread(roomId.value)
+    }
+
+    if (stompClient) {
+      stompClient.deactivate()
+      stompClient = null
+      isConnected.value = false
+    }
+
+    messages.value = []
+    hasMore.value = true
+    oldestCursor.value = null
+    isLoadingMore.value = false
+    await fetchInitialData()
+    connectWebSocket()
+  },
+)
+
 onUnmounted(() => {
-  sendLeaveMessage()
-  if (socket) {
-    socket.close()
+  if (stompClient) {
+    stompClient.deactivate()
   }
 })
 </script>
@@ -444,24 +858,25 @@ onUnmounted(() => {
       <ChatPanel
         v-else
         :messages="messages"
+        :has-more="hasMore"
+        :is-loading-more="isLoadingMore"
         :ride-info="rideInfo"
         :is-connected="isConnected"
         @send-message="handleSendMessage"
         @send-image="handleSendImage"
-        @open-profile="handleOpenProfile"
+        @exit="handleExitRecruit"
+        @load-more="loadOlderMessages"
       />
 
-      <RideSidebar
-        :user-profiles="usersData"
-        :ride-info="rideInfo"
-        @open-profile="handleOpenProfile"
-      />
+      <RideSidebar :user-profiles="usersData" :ride-info="rideInfo" />
     </main>
 
-    <ProfileModal
-      :is-open="isProfileModalOpen"
-      :profile="currentProfile"
-      @close="isProfileModalOpen = false"
+    <ChatAccessModal
+      :is-open="accessModal.open"
+      :title="accessModal.title"
+      :message="accessModal.message"
+      :confirm-text="accessModal.confirmText"
+      @confirm="handleAccessConfirm"
     />
   </div>
 </template>
